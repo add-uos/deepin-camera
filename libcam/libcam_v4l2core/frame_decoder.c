@@ -834,21 +834,51 @@ int decode_v4l2_frame(v4l2_dev_t *vd, v4l2_frame_buff_t *frame)
             {
                 int real_w = 0;
                 int real_h = 0;
-                if (jpeg_get_decoded_size(&real_w, &real_h) == 0 &&
-                    real_w > 0 && real_h > 0 &&
-                    (real_w != frame->width || real_h != frame->height))
-                {
-                    if(verbosity > 0)
-                        fprintf(stderr, "V4L2_CORE: (jpeg decoder) frame size %dx%d != negotiated %dx%d, using real size\n",
-                                real_w, real_h, frame->width, frame->height);
-                    frame->width  = real_w;
-                    frame->height = real_h;
-                }
+                jpeg_get_decoded_size(&real_w, &real_h);
 
-                if (real_w > 0 && real_h > 0)
+                /*
+                 * handle only frames that were actually decoded this time
+                 * (ret > 0); the decoded YU12 data lives in the decoder owned
+                 * buffer returned by jpeg_get_decoded_frame_buf(). The real
+                 * decoded size may differ from the negotiated resolution, so
+                 * resize the frame buffer to fit BEFORE copying any data into
+                 * it and only then set frame->width/height: this keeps the
+                 * invariant buffer >= width * height * 3 / 2 for every frame
+                 * handed to the rendering side, and avoids both the heap
+                 * overflow of writing a bigger decoded frame into the
+                 * negotiated-size buffer and the out of bounds read when a
+                 * failed realloc would leave a small buffer with big dims.
+                 */
+                if (ret > 0 && real_w > 0 && real_h > 0)
                 {
                     size_t need = (size_t)real_w * (size_t)real_h * 3 / 2;
-                    if (need > 0 && need != frame->yuv_frame_max_size)
+                    uint8_t *decoded = jpeg_get_decoded_frame_buf();
+                    if (decoded == NULL)
+                    {
+                        fprintf(stderr, "V4L2_CORE: (jpeg decoder) no decoded frame data available\n");
+                        ret = E_DECODE_ERR;
+                        return (ret);
+                    }
+
+                    if (need > frame->yuv_frame_max_size)
+                    {
+                        uint8_t *p = (uint8_t *)realloc(frame->yuv_frame, need);
+                        if (p)
+                        {
+                            frame->yuv_frame = p;
+                            frame->yuv_frame_max_size = need;
+                            if(verbosity > 0)
+                                fprintf(stderr, "V4L2_CORE: (jpeg decoder) yuv_frame grown to %dx%d (%zu bytes)\n",
+                                        real_w, real_h, need);
+                        }
+                        else
+                        {
+                            if(verbosity > 0)
+                                fprintf(stderr, "V4L2_CORE: (jpeg decoder) realloc failed for yuv_frame, drop frame\n");
+                            return E_ALLOC_ERR;
+                        }
+                    }
+                    else if (need < frame->yuv_frame_max_size)
                     {
                         uint8_t *p = (uint8_t *)realloc(frame->yuv_frame, need);
                         if (p)
@@ -859,12 +889,18 @@ int decode_v4l2_frame(v4l2_dev_t *vd, v4l2_frame_buff_t *frame)
                                 fprintf(stderr, "V4L2_CORE: (jpeg decoder) yuv_frame trimmed %dx%d (%zu bytes)\n",
                                         real_w, real_h, need);
                         }
-                        else
-                        {
-                            if(verbosity > 0)
-                                fprintf(stderr, "V4L2_CORE: (jpeg decoder) realloc failed for yuv_frame, keep old size\n");
-                            return E_ALLOC_ERR;
-                        }
+                        /* shrink failure is harmless, keep the old (bigger) buffer */
+                    }
+
+                    memcpy(frame->yuv_frame, decoded, need);
+
+                    if (real_w != frame->width || real_h != frame->height)
+                    {
+                        if(verbosity > 0)
+                            fprintf(stderr, "V4L2_CORE: (jpeg decoder) frame size %dx%d != negotiated %dx%d, using real size\n",
+                                    real_w, real_h, frame->width, frame->height);
+                        frame->width  = real_w;
+                        frame->height = real_h;
                     }
                 }
             }

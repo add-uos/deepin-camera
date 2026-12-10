@@ -125,6 +125,8 @@ typedef struct _jpeg_decoder_context_t
 	int pic_size;
 
 	uint8_t *tmp_frame; //temp frame buffer
+	uint8_t *out_frame; //decoder owned YU12 output buffer
+	size_t out_size;    //allocated size of out_frame
 
 } jpeg_decoder_context_t;
 
@@ -1516,6 +1518,33 @@ int jpeg_init_decoder(int width, int height)
 }
 
 /*
+ * make sure the decoder owned YU12 output buffer can hold `need` bytes
+ * the buffer only grows, so successive frames with different sizes
+ * never truncate the region that a later conversion is about to write
+ * args:
+ *   need - required capacity in bytes
+ *
+ * returns: E_OK on success; E_ALLOC_ERR when out of memory
+ */
+static int jpeg_ensure_out_capacity(size_t need)
+{
+    if (need <= jpeg_ctx->out_size)
+        return E_OK;
+
+    uint8_t *p = (uint8_t *) realloc(jpeg_ctx->out_frame, need);
+    if (p == NULL)
+    {
+        fprintf(stderr, "V4L2_CORE: (jpeg decoder) realloc failed for out_frame\n");
+        return E_ALLOC_ERR;
+    }
+
+    jpeg_ctx->out_frame = p;
+    jpeg_ctx->out_size  = need;
+
+    return E_OK;
+}
+
+/*
  * decode (m)jpeg frame
  * args:
  *    out_buf - pointer to decoded data
@@ -1525,9 +1554,17 @@ int jpeg_init_decoder(int width, int height)
  * asserts:
  *    jpeg_ctx is not null
  *    in_buf is not null
- *    out_buf is not null
  *
  * returns: decoded data size
+ *
+ * NOTE: the decoded YU12 data is written into the decoder owned buffer
+ *       returned by jpeg_get_decoded_frame_buf(), NOT into out_buf.
+ *       The real decoded size is only known after decoding and may be
+ *       bigger than the negotiated resolution; writing it directly into
+ *       the frame queue buffer (whose capacity matches the negotiated
+ *       resolution) would overflow the heap. The caller must first
+ *       resize its buffer to the size returned by jpeg_get_decoded_size()
+ *       and only then copy from jpeg_get_decoded_frame_buf().
  */
 int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size)
 {
@@ -1535,6 +1572,8 @@ int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size)
     assert(jpeg_ctx != NULL);
     assert(in_buf != NULL);
     assert(out_buf != NULL);
+
+    (void) out_buf; /* decoded data goes to jpeg_ctx->out_frame, see above */
 
     AVPacket avpkt;
 
@@ -1601,7 +1640,13 @@ int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size)
                                                        sw_frame->format, dec_w, dec_h, 1);
             }
             if (sw_frame->format == AV_PIX_FMT_NV12) {
-                nv12_to_yu12(out_buf, jpeg_ctx->tmp_frame, jpeg_ctx->width, jpeg_ctx->height);
+                size_t out_need = (size_t)jpeg_ctx->width * (size_t)jpeg_ctx->height * 3 / 2;
+                if (jpeg_ensure_out_capacity(out_need) != E_OK)
+                {
+                    getAvutil()->m_av_frame_free(&sw_frame);
+                    return -1;
+                }
+                nv12_to_yu12(jpeg_ctx->out_frame, jpeg_ctx->tmp_frame, jpeg_ctx->width, jpeg_ctx->height);
                 getAvutil()->m_av_frame_free(&sw_frame);
                 return jpeg_ctx->pic_size;
             }
@@ -1650,10 +1695,18 @@ int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size)
 #endif
         }
 
+        {
+            /* decoded YU12 output is always width * height * 3 / 2 bytes;
+             * make sure the output buffer can hold it before writing */
+            size_t out_need = (size_t)jpeg_ctx->width * (size_t)jpeg_ctx->height * 3 / 2;
+            if (jpeg_ensure_out_capacity(out_need) != E_OK)
+                return -1;
+        }
+
         if (codec_data->context->pix_fmt == AV_PIX_FMT_YUVJ422P) {
             /* libavcodec output is in yuvj422p */
 
-            yuv422p_to_yu12(out_buf, jpeg_ctx->tmp_frame, jpeg_ctx->width, jpeg_ctx->height);
+            yuv422p_to_yu12(jpeg_ctx->out_frame, jpeg_ctx->tmp_frame, jpeg_ctx->width, jpeg_ctx->height);
             return jpeg_ctx->pic_size;
         } else if (codec_data->context->pix_fmt == AV_PIX_FMT_YUVJ420P) {
             /* libavcodec output is in yuvj420p */
@@ -1661,7 +1714,7 @@ int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size)
             if (jpeg_ctx->pic_size > (size_t)(jpeg_ctx->width * jpeg_ctx->height * 3 / 2))
                 jpeg_ctx->pic_size  = (size_t)(jpeg_ctx->width * jpeg_ctx->height * 3 / 2);
 
-            memcpy(out_buf, jpeg_ctx->tmp_frame, jpeg_ctx->pic_size);
+            memcpy(jpeg_ctx->out_frame, jpeg_ctx->tmp_frame, jpeg_ctx->pic_size);
 
             return jpeg_ctx->pic_size;
         }else
@@ -1691,6 +1744,28 @@ int jpeg_get_decoded_size(int *out_w, int *out_h)
     if (out_w) *out_w = jpeg_ctx->width;
     if (out_h) *out_h = jpeg_ctx->height;
     return 0;
+}
+
+/*
+ * get the decoder owned buffer holding the last decoded YU12 frame
+ * (filled by jpeg_decode(), sized width * height * 3 / 2, see
+ * jpeg_get_decoded_size())
+ *
+ * args:
+ *    none
+ *
+ * asserts:
+ *    none
+ *
+ * returns: pointer to the decoded YU12 data, or NULL when the decoder is
+ *          not initialized or no frame data is available
+ */
+uint8_t *jpeg_get_decoded_frame_buf(void)
+{
+    if (jpeg_ctx == NULL)
+        return NULL;
+
+    return jpeg_ctx->out_frame;
 }
 
 /*
@@ -1731,6 +1806,9 @@ void jpeg_close_decoder()
 
     if(jpeg_ctx->tmp_frame)
         free(jpeg_ctx->tmp_frame);
+
+    if(jpeg_ctx->out_frame)
+        free(jpeg_ctx->out_frame);
 
     free(codec_data);
     free(jpeg_ctx);

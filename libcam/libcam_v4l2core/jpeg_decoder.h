@@ -86,6 +86,24 @@ int jpeg_decode(uint8_t *out_buf, uint8_t *in_buf, int size);
 int jpeg_get_decoded_size(int *out_w, int *out_h);
 
 /*
+ * get the decoder owned buffer holding the last decoded YU12 frame
+ * (filled by jpeg_decode(), sized width * height * 3 / 2, see
+ * jpeg_get_decoded_size()); callers must copy from this buffer instead
+ * of relying on jpeg_decode() writing into their own buffer, since the
+ * real decoded size is only known after decoding
+ *
+ * args:
+ *    none
+ *
+ * asserts:
+ *    none
+ *
+ * returns: pointer to the decoded YU12 data, or NULL when the decoder is
+ *          not initialized or no frame data is available
+ */
+uint8_t *jpeg_get_decoded_frame_buf(void);
+
+/*
  * close (m)jpeg decoder context
  * args:
  *    none
