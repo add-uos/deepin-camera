@@ -1342,6 +1342,13 @@ v4l2_frame_buff_t *v4l2core_get_decoded_frame(v4l2_dev_t *vd)
 		if(decode_v4l2_frame(vd, frame) != E_OK)
 		{
 			fprintf(stderr, "V4L2_CORE: Error - Couldn't decode frame\n");
+			/*
+			 * the frame buffer may not match the decoded frame size after a
+			 * decode error, do not hand it back to the rendering side:
+			 * release it back to the queue and report a delayed frame
+			 */
+			v4l2core_release_frame(vd, frame);
+			return NULL;
 		}
 	}
 	
